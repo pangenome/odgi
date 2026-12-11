@@ -136,7 +136,7 @@ latex_documents = [
 
 # One entry per manual page. List of tuples
 # (source start file, name, description, authors, manual section).
-# we list the authors seperately
+# we list the authors separately
 EG = 'Erik Garrison'
 AG = 'Andrea Guarracino'
 SH = 'Simon Heumos'
