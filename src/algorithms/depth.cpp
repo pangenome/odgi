@@ -14,87 +14,98 @@ std::vector<handle_t> find_handles_exceeding_depth_limits(const MutablePathDelet
     return handles;
 }
 
+static bool edge_less(const edge_t& a, const edge_t& b) {
+    return std::make_pair(as_integer(a.first), as_integer(a.second))
+        < std::make_pair(as_integer(b.first), as_integer(b.second));
+}
+
+/// Count how many path steps cross each edge on the two sides of a node (in its forward orientation).
+/// Edges that no path uses are listed with a depth of 0.
+static void count_edge_depths(const MutablePathDeletableHandleGraph& graph, const handle_t& handle,
+                              hash_map<handle_t, uint64_t>& nexts, hash_map<handle_t, uint64_t>& prevs) {
+    graph.follow_edges(handle, false, [&](const handle_t& next) { nexts[next] = 0; });
+    graph.follow_edges(handle, true, [&](const handle_t& prev) { prevs[prev] = 0; });
+    graph.for_each_step_on_handle(handle, [&](const step_handle_t& step) {
+            const handle_t here = graph.get_handle_of_step(step);
+            // a step in reverse leaves the node through its left side and enters it through its right side
+            const bool is_rev = graph.get_is_reverse(here);
+            if (graph.has_next_step(step)) {
+                const handle_t next = graph.get_handle_of_step(graph.get_next_step(step));
+                ++(is_rev ? prevs[graph.flip(next)] : nexts[next]);
+            }
+            if (graph.has_previous_step(step)) {
+                const handle_t prev = graph.get_handle_of_step(graph.get_previous_step(step));
+                // an edge between a node and its own flip was already counted from the previous step
+                if (prev != graph.flip(here)) {
+                    ++(is_rev ? nexts[graph.flip(prev)] : prevs[prev]);
+                }
+            }
+        });
+}
+
+/// The same edge can be written in two ways, choose one of them
+static edge_t canonical_edge(const MutablePathDeletableHandleGraph& graph, const handle_t& left, const handle_t& right) {
+    const edge_t edge = std::make_pair(left, right);
+    const edge_t flipped = std::make_pair(graph.flip(right), graph.flip(left));
+    return edge_less(flipped, edge) ? flipped : edge;
+}
+
+static void sort_and_deduplicate(std::vector<edge_t>& edges) {
+    std::sort(edges.begin(), edges.end(), edge_less);
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+}
+
 std::vector<edge_t> find_edges_exceeding_depth_limits(const MutablePathDeletableHandleGraph& graph, uint64_t min_depth, uint64_t max_depth) {
     std::vector<edge_t> edges;
     graph.for_each_handle([&](const handle_t& handle) {
             hash_map<handle_t, uint64_t> nexts;
             hash_map<handle_t, uint64_t> prevs;
-            graph.for_each_step_on_handle(handle, [&](const step_handle_t& step) {
-                    if (graph.has_next_step(step)) {
-                        step_handle_t next = graph.get_next_step(step);
-                        ++nexts[graph.get_handle_of_step(next)];
-                    }
-                    if (graph.has_previous_step(step)) {
-                        step_handle_t prev = graph.get_previous_step(step);
-                        ++prevs[graph.get_handle_of_step(prev)];
-                    }
-                });
+            count_edge_depths(graph, handle, nexts, prevs);
             for (auto& n : nexts) {
                 const uint64_t& path_cov = n.second;
                 if (min_depth && path_cov < min_depth || max_depth && path_cov > max_depth) {
-                    edges.push_back(std::make_pair(handle, n.first));
+                    edges.push_back(canonical_edge(graph, handle, n.first));
                 }
             }
             for (auto& p : prevs) {
                 const uint64_t& path_cov = p.second;
                 if (min_depth && path_cov < min_depth || max_depth && path_cov > max_depth) {
-                    edges.push_back(std::make_pair(p.first, handle));
+                    edges.push_back(canonical_edge(graph, p.first, handle));
                 }
             }
         });
-    std::sort(edges.begin(), edges.end(), [](const edge_t& a, const edge_t& b) {
-            return std::make_pair(as_integer(a.first), as_integer(a.second))
-                < std::make_pair(as_integer(b.first), as_integer(b.second));
-        });
-    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    sort_and_deduplicate(edges);
     return edges;
 }
 
 std::vector<edge_t> keep_mutual_best_edges(const MutablePathDeletableHandleGraph& graph, uint64_t n_best) {
     std::vector<edge_t> edges;
+    // deepest first, ties are broken in the same way at both ends of an edge
+    auto drop_all_but_best =
+        [&](std::vector<std::pair<uint64_t, edge_t>>& ranked) {
+            std::sort(ranked.begin(), ranked.end(), [](const std::pair<uint64_t, edge_t>& a, const std::pair<uint64_t, edge_t>& b) {
+                    return a.first != b.first ? a.first > b.first : edge_less(a.second, b.second);
+                });
+            for (uint64_t i = n_best; i < ranked.size(); ++i) {
+                edges.push_back(ranked[i].second);
+            }
+        };
     graph.for_each_handle([&](const handle_t& handle) {
             hash_map<handle_t, uint64_t> nexts;
             hash_map<handle_t, uint64_t> prevs;
-            graph.for_each_step_on_handle(handle, [&](const step_handle_t& step) {
-                    if (graph.has_next_step(step)) {
-                        step_handle_t next = graph.get_next_step(step);
-                        ++nexts[graph.get_handle_of_step(next)];
-                    }
-                    if (graph.has_previous_step(step)) {
-                        step_handle_t prev = graph.get_previous_step(step);
-                        ++prevs[graph.get_handle_of_step(prev)];
-                    }
-                });
-            std::map<uint64_t, handle_t> nexts_sorted;
+            count_edge_depths(graph, handle, nexts, prevs);
+            std::vector<std::pair<uint64_t, edge_t>> ranked;
             for (auto& n : nexts) {
-                nexts_sorted[n.second] = n.first;
+                ranked.push_back(std::make_pair(n.second, canonical_edge(graph, handle, n.first)));
             }
-            std::map<uint64_t, handle_t> prevs_sorted;
+            drop_all_but_best(ranked);
+            ranked.clear();
             for (auto& p : prevs) {
-                prevs_sorted[p.second] = p.first;
+                ranked.push_back(std::make_pair(p.second, canonical_edge(graph, p.first, handle)));
             }
-            uint64_t i = 0;
-            for (auto& n : nexts_sorted) {
-                if (nexts.size() - i++ > n_best) {
-                    edges.push_back(std::make_pair(handle, n.second));
-                } else {
-                    break;
-                }
-            }
-            i = 0;
-            for (auto& p : prevs_sorted) {
-                if (prevs.size() - i++ > n_best) {
-                    edges.push_back(std::make_pair(p.second, handle));
-                } else {
-                    break;
-                }
-            }
+            drop_all_but_best(ranked);
         });
-    std::sort(edges.begin(), edges.end(), [](const edge_t& a, const edge_t& b) {
-            return std::make_pair(as_integer(a.first), as_integer(a.second))
-                < std::make_pair(as_integer(b.first), as_integer(b.second));
-        });
-    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    sort_and_deduplicate(edges);
     return edges;
 }
 
